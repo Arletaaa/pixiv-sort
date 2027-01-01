@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         pixiv 收藏排序
 // @namespace    dsh.pixiv.sort
-// @version      2.0.0
-// @description  pixiv 标签搜索页按收藏数/浏览量重排结果，支持 R-18/AI 筛选、阈值过滤、页码范围、一键保存原图
+// @version      2.2.1
+// @description  pixiv 标签搜索页按收藏数/浏览量排序，支持年龄、作品类型、AI 和数值筛选，以及原图下载
 // @downloadURL  https://cdn.jsdelivr.net/gh/Arletaaa/pixiv-sort@main/pixiv-sort.user.js
 // @updateURL    https://cdn.jsdelivr.net/gh/Arletaaa/pixiv-sort@main/pixiv-sort.user.js
 // @match        https://www.pixiv.net/*
@@ -30,7 +30,8 @@
     minEnabled: false,
     minKey: 'bookmark',         // 'bookmark' | 'view'
     minValue: 0,
-    filterR18: false,           // true → mode=safe
+    age: 'all',
+    types: [0, 1, 2],
     filterAI: true,             // true → ai_type=1
     saveMode: 'download',       // 'download' | 'dir'
     saveDir: 'pixiv',
@@ -44,6 +45,13 @@
   }
   const savedConfig = readJson(CFG_KEY, {});
   const cfg = Object.assign({}, DEF, savedConfig);
+  const ages = { all: '全部', safe: '全年龄', r18: 'R-18' };
+  const typeNames = ['插画', '漫画', '动图'];
+  if (!Object.hasOwn(ages, savedConfig.age)) cfg.age = savedConfig.filterR18 ? 'safe' : 'all';
+  delete cfg.filterR18;
+  cfg.types = DEF.types.filter(id => Array.isArray(cfg.types) && cfg.types.includes(id));
+  delete cfg.remember;
+  delete cfg.recent;
   const persist = () => { try { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch (e) { log('设置未保存 ' + e.message); } };
 
   // 老配置只有 pages（单值），迁移成 1..N
@@ -142,8 +150,9 @@
     if (!base) return '无间隔';
     return Math.round(base * 0.6) + '–' + Math.round(base * 1.4) + ' ms';
   }
-  function filterText() {
-    return (cfg.filterR18 ? '屏蔽 R-18' : '含 R-18') + ' · ' + (cfg.filterAI ? '屏蔽 AI' : '含 AI');
+  function filterText(options = cfg) {
+    return ages[options.age] + ' · ' + (options.types.map(id => typeNames[id]).join('、') || '未选类型') +
+      ' · ' + (options.filterAI ? '屏蔽 AI' : '含 AI');
   }
   function pageText() {
     return cfg.pageFrom === cfg.pageTo
@@ -195,16 +204,26 @@
     it.__v = d.v ?? toNum(row.v);
   }
 
+  function updatePending() {
+    const applied = state.applied;
+    const changed = applied && filterText(applied) !== filterText(cfg);
+    $('pxs-run').textContent = applied ? '重新抓取' : '开始抓取';
+    $('pxs-pending').textContent = !cfg.types.length ? '未选择作品类型，暂不抓取' :
+      changed ? '筛选条件已修改，重新抓取后生效' : '';
+    $('pxs-pending').hidden = !$('pxs-pending').textContent;
+  }
+
   function rebuild() {
     $('pxs-confirm').hidden = $('pxs-cancel').hidden = true;
     const score = it => metricOf(it, cfg.sortKey) ?? -1;
+    updatePending();
     state.shown = state.items.filter(it => !filtering() ||
       (metricOf(it, cfg.minKey) ?? -1) >= cfg.minValue).sort((a, b) => score(b) - score(a));
     const n = state.items.filter(missing).length;
     el.fill.hidden = !n || state.running;
     el.fill.textContent = '补全数据 (' + n + ')';
     renderPage();
-    setStatus(summary() + ' · 显示 ' + state.shown.length + '/' + state.items.length +
+    setStatus(summary() + ' · ' + filterText(state.applied) + ' · 显示 ' + state.shown.length + '/' + state.items.length +
       (n ? ' · 缺数据 ' + n + ' 条，排序或筛选可能不完整' : ''));
   }
 
@@ -272,6 +291,15 @@
       thumb.appendChild(multi);
     }
 
+    const type = toNum(it.illustType);
+    if (type === 1 || type === 2) {
+      const badge = document.createElement('span');
+      badge.className = 'pxs-kind';
+      badge.dataset.kind = type === 2 ? 'ugoira' : 'manga';
+      badge.textContent = typeNames[type];
+      thumb.appendChild(badge);
+    }
+
     const dl = document.createElement('button');
     dl.className = 'pxs-dl';
     dl.type = 'button';
@@ -307,11 +335,24 @@
     box-shadow:0 12px 32px -14px rgba(15,23,42,.3);letter-spacing:.02em;transition:.18s ease}
   #pxs-fab::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--accent)}
   #pxs-fab:hover{border-color:var(--accent);color:var(--accent);transform:translateY(-1px)}
-  #pxs-panel{pointer-events:auto;position:fixed;right:22px;bottom:78px;width:min(1060px,92vw);height:min(78vh,720px);
+  #pxs-panel{pointer-events:auto;position:fixed;right:22px;bottom:78px;width:min(var(--panel-w,min(1060px,92vw)),100vw - 34px);height:min(var(--panel-h,min(78vh,720px)),100vh - 90px);
     display:flex;flex-direction:column;background:#fff;border:1px solid var(--line);border-radius:18px;
     box-shadow:0 34px 80px -28px rgba(15,23,42,.38);overflow:hidden}
   #pxs-panel[hidden]{display:none}
-  #pxs-head{display:flex;align-items:center;gap:16px;padding:14px 18px;border-bottom:1px solid var(--line)}
+  #pxs-root #pxs-resize{position:absolute;top:0;left:0;z-index:2;width:26px;height:26px;min-width:0;min-height:0;
+    cursor:nwse-resize;touch-action:none;padding:0;border:none;background:transparent;color:var(--muted)}
+  #pxs-resize::before,#pxs-resize::after{content:"";position:absolute;top:10px;left:4px;width:14px;height:2px;
+    background:currentColor;transform:rotate(-45deg);border-radius:2px}
+  #pxs-resize::after{width:20px;top:14px;left:5px}
+  #pxs-root #pxs-resize:hover{color:var(--accent)}
+  #pxs-panel[data-small="1"] #pxs-head{padding:9px 12px 9px 30px;gap:8px}
+  #pxs-panel[data-small="1"] .pxs-brand{display:none}
+  #pxs-panel[data-small="1"] #pxs-settings{position:absolute;inset:0 0 auto;z-index:3;max-height:90%;box-shadow:0 8px 24px #0002}
+  #pxs-panel[data-small="1"] #pxs-sheet-close{display:block;position:sticky;top:0;z-index:1;flex:none}
+  #pxs-panel[data-small="1"] #pxs-grid{padding:10px;gap:10px;grid-template-columns:repeat(auto-fill,minmax(140px,1fr))}
+  #pxs-panel[data-small="1"] #pxs-statusbar{max-height:30%;overflow:auto;flex-shrink:0}
+  #pxs-panel[data-small="1"] #pxs-controls{gap:10px;padding:0 0 10px}
+  #pxs-head{display:flex;align-items:center;gap:16px;padding:14px 18px 14px 30px;border-bottom:1px solid var(--line)}
   .pxs-brand{font-size:11px;letter-spacing:.16em;color:var(--muted);white-space:nowrap}
   #pxs-kw{font-size:12px;padding:3px 10px;border:1px solid var(--line);border-radius:999px;background:var(--soft);
     max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -335,7 +376,18 @@
   .pxs-sep{width:1px;height:18px;background:var(--line)}
   .pxs-check{display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none;color:var(--ink)}
   .pxs-check input{width:14px;height:14px;margin:0;accent-color:var(--accent)}
-  .pxs-filters{display:inline-flex;align-items:center;gap:14px;padding:3px 12px;border:1px solid var(--line);border-radius:999px;background:#fcfcfd}
+  #pxs-filters{display:flex;align-items:center;flex-wrap:wrap;gap:10px 24px;flex:1 0 100%;min-width:0;margin:0;padding:0;border:0}
+  #pxs-filters:disabled{opacity:.65}
+  .pxs-filter-group,.pxs-types,.pxs-ages{display:flex;align-items:center;gap:10px}
+  .pxs-ages{background:var(--soft);border-radius:10px;padding:3px;gap:2px}
+  .pxs-ages label{position:relative;cursor:pointer;flex:1}
+  .pxs-ages input{position:absolute;inset:0;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
+  .pxs-ages span{display:grid;place-items:center;min-height:30px;width:100%;padding:0 13px;border-radius:7px;white-space:nowrap;color:var(--ink)}
+  .pxs-ages input:checked + span{background:var(--accent);color:white;font-weight:600}
+  .pxs-ages input:focus-visible + span{outline:2px solid var(--ink);outline-offset:1px}
+  .pxs-types{gap:4px}
+  .pxs-types label{padding:0 8px;min-height:32px}
+  #pxs-pending{font-weight:600;color:var(--ink)}
   .pxs-seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
   .pxs-seg button{padding:4px 14px;border:0;background:#fff;font-size:12px;color:var(--muted);transition:.15s}
   .pxs-seg button[data-on="1"]{background:var(--accent);color:#fff;font-weight:600}
@@ -378,6 +430,9 @@
     background:rgba(255,255,255,.94);font-size:11px;font-variant-numeric:tabular-nums;box-shadow:0 1px 4px rgba(15,23,42,.14)}
   .pxs-score i{font-style:normal;color:#e8456b}
   .pxs-multi{position:absolute;right:8px;top:8px;padding:2px 7px;border-radius:6px;background:rgba(16,18,22,.72);color:#fff;font-size:10px}
+  .pxs-kind{position:absolute;left:8px;bottom:8px;padding:3px 6px;border-radius:6px;
+    background:#1655a6;color:#fff;font-size:11px;font-weight:600;line-height:14px;box-shadow:0 1px 4px #0003;pointer-events:none}
+  .pxs-kind[data-kind="ugoira"]{background:#7137b5}
   .pxs-dl{position:absolute;right:8px;bottom:8px;padding:4px 10px;border:1px solid var(--line);border-radius:7px;background:#fff;
     font-size:11px;opacity:0;transition:.15s ease;box-shadow:0 2px 10px rgba(15,23,42,.16)}
   .pxs-card:hover .pxs-dl{opacity:1}
@@ -394,7 +449,7 @@
   .pxs-pg:not(:disabled):hover{border-color:var(--accent);color:var(--accent)}
   .pxs-pg:disabled{opacity:.32;cursor:default}
   #pxs-pageinfo{min-width:150px;text-align:center;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-  #pxs-logbox{border-top:1px solid var(--line);max-height:132px;overflow:auto;background:#fcfcfd}
+  #pxs-logbox{flex:none;overflow-wrap:anywhere;border-top:1px solid var(--line);max-height:132px;overflow:auto;background:#fcfcfd}
   #pxs-logbox summary{padding:6px 18px;font-size:11px;color:#98a0ac;cursor:pointer;letter-spacing:.06em}
   #pxs-log{margin:0;padding:0 18px 10px;font:11px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;color:#8b939f;white-space:pre-wrap}
   #pxs-root [hidden]{display:none!important}
@@ -411,9 +466,11 @@
     #pxs-root button,#pxs-root select,#pxs-root label{min-height:44px}
     #pxs-root button{min-width:44px;touch-action:manipulation}
     #pxs-root input:not([type=checkbox],[type=radio]){font-size:16px;min-height:40px}
+    .pxs-ages span{min-height:44px}
     #pxs-root .pxs-picker{max-height:90%}
   }
   @media (max-width:800px),(max-height:540px){
+    #pxs-root #pxs-resize{display:none}
     html:has(#pxs-panel:not([hidden])),body:has(#pxs-panel:not([hidden])){overflow:hidden}
     #pxs-fab{bottom:calc(16px + env(safe-area-inset-bottom));right:16px}
     #pxs-root #pxs-panel{inset:0;width:100%;height:100vh;height:100dvh;border:none;border-radius:0;
@@ -426,6 +483,11 @@
       box-shadow:0 0 0 100vmax #08152b66;border-radius:18px 18px 0 0}
     #pxs-sheet-close{display:block;position:sticky;top:0;z-index:1;flex:none}
     #pxs-controls{padding:0 0 10px;gap:6px}
+    #pxs-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));align-items:end;gap:10px}
+    .pxs-filter-group{display:grid;gap:5px;min-width:0}
+    .pxs-types label{flex:1;justify-content:center;padding:0 3px}
+    .pxs-ages span{padding:0 4px}
+    #pxs-filters .pxs-check input{width:17px;height:17px}
     #pxs-controls label,.pxs-row label,.pxs-row{gap:6px;flex-wrap:wrap;max-width:100%}
     #pxs-settings input[type=text]{max-width:100%}
     #pxs-grid{min-height:0;grid-template-columns:repeat(auto-fill,minmax(min(42%,150px),1fr));padding:10px;gap:12px}
@@ -446,6 +508,7 @@
   root.innerHTML = '<style>' + CSS + '</style>' +
     '<button id="pxs-fab">收藏/浏览排序</button>' +
     '<section id="pxs-panel" hidden>' +
+      '<button id="pxs-resize" aria-label="调整窗口大小" title="拖动调整大小，双击恢复默认大小"></button>' +
       '<header id="pxs-head">' +
         '<span class="pxs-brand">PIXIV · 收藏/浏览排序</span>' +
         '<span id="pxs-kw">—</span>' +
@@ -459,19 +522,24 @@
         '<span id="pxs-jitter">—</span>' +
         '<label>抓取范围 第 <input id="pxs-from" class="pxs-num" type="number" min="1" max="50"> 页 — 第 <input id="pxs-to" class="pxs-num" type="number" min="1" max="50"> 页</label>' +
         '<label>每页显示 <select id="pxs-size" class="pxs-sel"><option value="12">12</option><option value="24">24</option><option value="48">48</option></select></label>' +
-        '<span class="pxs-sep"></span>' +
-        '<span class="pxs-filters">' +
-          '<label class="pxs-check"><input id="pxs-f-r18" type="checkbox"> 屏蔽 R-18</label>' +
+        '<fieldset id="pxs-filters" aria-label="作品筛选">' +
+          '<div class="pxs-filter-group" role="radiogroup" aria-label="年龄"><span>年龄</span><div class="pxs-ages">' +
+            Object.entries(ages).map(([key,name]) =>
+              '<label><input type="radio" name="pxs-age" id="pxs-age-' + key + '" value="' + key + '"><span>' + name + '</span></label>').join('') +
+          '</div></div>' +
+          '<div class="pxs-filter-group" role="group" aria-label="作品类型"><span>作品类型</span><div class="pxs-types">' +
+            typeNames.map((name,id) =>
+              '<label class="pxs-check"><input type="checkbox" id="pxs-type-' + id + '" value="' + id + '">' + name + '</label>').join('') +
+          '</div></div>' +
           '<label class="pxs-check"><input id="pxs-f-ai" type="checkbox"> 屏蔽 AI 作品</label>' +
-        '</span>' +
+        '</fieldset>' +
       '</div>' +
       '<div id="pxs-settings"><button id="pxs-sheet-close" class="pxs-btn pxs-btn-primary">完成设置</button>' +
-        '<div class="pxs-row"><label><input type="checkbox" id="pxs-remember">记住最近 10 个标签（关闭即清除）</label><span id="pxs-history" class="pxs-row"></span></div>' +
         '<details class="pxs-guide">' +
           '<summary>使用指引</summary>' +
           '<ol>' +
             '<li>在标签搜索页打开（如 <code>/tags/初音ミク/artworks</code>），点右下角「收藏排序」。</li>' +
-            '<li>点「开始抓取」：按当前 R-18 / AI 筛选与页码范围取结果，页数越多等待越久。</li>' +
+            '<li>年龄、作品类型和 AI 条件在点击「开始抓取」或「重新抓取」时生效。类型留空时不发起请求。</li>' +
             '<li>「设置 → 排序依据」切换收藏数 / 浏览量，切换即时重排，不重新请求。</li>' +
             '<li>若角标显示 —，说明接口没返回数值：点状态栏右侧「补全数据」，逐条补一次（缓存最长 7 天）。</li>' +
             '<li>下载原图：鼠标悬停缩略图，点「⬇ 原图」；多页作品会先让你选 p0…pN。</li>' +
@@ -522,8 +590,9 @@
           '<button id="pxs-refresh" class="pxs-btn">刷新全部数据</button><button id="pxs-clearcache" class="pxs-btn pxs-btn-sm">清除缓存</button>' +
           '<span class="pxs-hint">只存作品 ID 与数值，最长 7 天过期</span>' +
         '</div>' +
+        '<details id="pxs-logbox"><summary>日志</summary><pre id="pxs-log"></pre></details>' +
       '</div>' +
-      '<div id="pxs-statusbar"><span id="pxs-status" role="status">就绪</span><span class="pxs-grow"></span>' +
+      '<div id="pxs-statusbar"><div id="pxs-status"><span id="pxs-message" role="status">就绪</span><div id="pxs-pending" role="status" hidden></div></div><span class="pxs-grow"></span>' +
         '<button id="pxs-dl" hidden title="全部结束后点击清零"></button><button id="pxs-dlstop" class="pxs-btn" hidden>取消排队</button><button id="pxs-retry" class="pxs-btn" hidden>重试失败项</button>' +
         '<button class="pxs-btn" id="pxs-pause" hidden>暂停</button><button class="pxs-btn" id="pxs-stop" hidden>停止</button>' +
         '<button id="pxs-resume" class="pxs-btn" hidden>继续抓取</button><button id="pxs-confirm" class="pxs-btn" hidden>确认补全</button><button id="pxs-cancel" class="pxs-btn" hidden>取消</button><button id="pxs-fill" hidden>补全数据</button></div>' +
@@ -534,13 +603,12 @@
         '<span id="pxs-pageinfo">—</span>' +
         '<button id="pxs-next" class="pxs-pg">›</button>' +
       '</footer>' +
-      '<details id="pxs-logbox"><summary>日志</summary><pre id="pxs-log"></pre></details>' +
     '</section>';
   document.body.appendChild(root);
 
   const $ = id => root.querySelector('#' + id);
   const el = {
-    fab: $('pxs-fab'), panel: $('pxs-panel'), kw: $('pxs-kw'), status: $('pxs-status'),
+    fab: $('pxs-fab'), panel: $('pxs-panel'), kw: $('pxs-kw'), status: $('pxs-message'),
     grid: $('pxs-grid'), info: $('pxs-pageinfo'), prev: $('pxs-prev'), next: $('pxs-next'),
     log: $('pxs-log'), fill: $('pxs-fill'), jitter: $('pxs-jitter'),
   };
@@ -590,7 +658,18 @@
   }
 
   // 筛选是服务端参数：先清掉继承来的 mode / ai_type，再按开关重新写入
-  function searchUrl(kw, p, options) {
+  function searchSources(types) {
+    if (types.length === 3) return [{ path:'artworks', type:'all', key:'illustManga' }];
+    const sources = [];
+    const illust = types.includes(0), animation = types.includes(2);
+    if (illust || animation) {
+      sources.push({ path:'illustrations', key:'illust',
+        type:illust && animation ? 'illust_and_ugoira' : illust ? 'illust' : 'ugoira' });
+    }
+    if (types.includes(1)) sources.push({ path:'manga', key:'manga' });
+    return sources;
+  }
+  function searchUrl(kw, p, options, source) {
     const qs = new URLSearchParams(options.search);
     qs.delete('p');
     qs.delete('mode');
@@ -599,10 +678,11 @@
     qs.set('p', String(p));
     if (!qs.has('order')) qs.set('order', 'date_d');
     if (!qs.has('s_mode')) qs.set('s_mode', 's_tag');
-    if (!qs.has('type')) qs.set('type', 'all');
-    if (options.filterR18) qs.set('mode', 'safe');
+    qs.delete('type');
+    if (source.type) qs.set('type', source.type);
+    qs.set('mode', options.age);
     if (options.filterAI) qs.set('ai_type', '1');   // 1 = 非 AI 生成
-    return '/ajax/search/artworks/' + encodeURIComponent(kw) + '?' + qs.toString();
+    return '/ajax/search/' + source.path + '/' + encodeURIComponent(kw) + '?' + qs.toString();
   }
 
   let active;
@@ -611,7 +691,7 @@
     active = job;
     showResume();
     state.running = !!job;
-    for (const id of ['run','interval','from','to','f-ai','f-r18','clearcache','refresh']) {
+    for (const id of ['run','interval','from','to','filters','clearcache','refresh']) {
       $('pxs-' + id).disabled = !!job;
     }
     $('pxs-pause').hidden = $('pxs-stop').hidden = !job;
@@ -704,19 +784,19 @@
 
   // 仅在当前标签页会话内恢复抓取进度，不保存登录信息。
   const checkpointKey = 'pxs.progress';
-  function checkpoint(next) {
+  function checkpoint(next, finished = []) {
     try {
       if (!next) sessionStorage.removeItem(checkpointKey);
       else {
-        const items = state.items.map(({id,title,userName,url,pageCount,bookmarkCount,viewCount,createDate}) =>
-          ({id,title,userName,url,pageCount,bookmarkCount,viewCount,createDate}));
-        sessionStorage.setItem(checkpointKey,JSON.stringify({key:queryKey(),next,items}));
+        const items = state.items.map(({id,title,userName,url,pageCount,bookmarkCount,viewCount,createDate,illustType}) =>
+          ({id,title,userName,url,pageCount,bookmarkCount,viewCount,createDate,illustType}));
+        sessionStorage.setItem(checkpointKey,JSON.stringify({key:queryKey(),next,items,finished}));
       }
     } catch (e) { log('无法保存进度 ' + e.message); }
     showResume();
   }
   function queryKey() {
-    return JSON.stringify([location.href,cfg.pageFrom,cfg.pageTo,cfg.filterAI,cfg.filterR18]);
+    return JSON.stringify([location.href,cfg.pageFrom,cfg.pageTo,cfg.filterAI,cfg.age,cfg.types]);
   }
   function showResume() {
     if (active) { $('pxs-resume').hidden = true; return; }
@@ -730,65 +810,56 @@
       button.onclick = () => run(saved);
     }
   }
-  function historyUI(record = false) {
-    const box = $('pxs-history');
-    box.replaceChildren();
-    $('pxs-remember').checked = !!cfg.remember;
-    if (!cfg.remember) return;
-    if (record) {
-      cfg.recent = [currentKeyword(),...(cfg.recent || []).filter(k=>k!==currentKeyword())].slice(0,10);
-      persist();
-    }
-    for (const kw of cfg.recent || []) {
-      const a = document.createElement('a');
-      a.href = '/tags/' + encodeURIComponent(kw) + '/artworks';
-      a.textContent = kw;
-      box.append(a);
-    }
-  }
-  $('pxs-remember').onchange = e => {
-    cfg.remember = e.target.checked;
-    if (!cfg.remember) cfg.recent = [];
-    persist();
-    historyUI();
-  };
-  historyUI();
 
   function run(saved) {
     if (active) return;
+    if (!cfg.types.length) {
+      updatePending();
+      return;
+    }
     $('pxs-settings').dataset.open = '0';
     readRange();
     return execute(async job => {
       state.keyword = job.kw;
-      historyUI(true);
+      state.applied = job.options;
       state.items = saved?.items || [];
       state.items.forEach(mergeCache);
       rebuild();
       const seen = new Set(state.items.map(it => String(it.id)));
       if (!saved) checkpoint(null);
       const { pageFrom, pageTo } = job.options;
+      const sources = searchSources(job.options.types).filter(s => !saved?.finished?.includes(s.path));
+      const finished = new Set(saved?.finished);
+      let requested = false;
       for (let p = saved?.next || pageFrom; p <= pageTo; p++) {
-        if (p > (saved?.next || pageFrom)) await wait(job, delay());
-        setStatus('抓取第 ' + p + '/' + pageTo + ' 页 · ' + state.items.length + ' 条');
-        const body = await request(job, searchUrl(job.kw, p, job.options));
-        check(job);
-        const im = body.illustManga || body.illust || body.manga;
-        if (!Array.isArray(im?.data)) throw new Error('搜索结果格式异常');
-        for (const it of im.data) {
-          if (!/^\d+$/.test(it?.id) || seen.has(String(it.id))) continue;
-          seen.add(String(it.id));
-          mergeCache(it);
-          state.items.push(it);
+        for (const source of sources) {
+          if (finished.has(source.path)) continue;
+          if (requested) await wait(job, delay());
+          requested = true;
+          setStatus('抓取第 ' + p + '/' + pageTo + ' 页 · ' + state.items.length + ' 条');
+          const body = await request(job, searchUrl(job.kw, p, job.options, source));
+          check(job);
+          const result = body[source.key];
+          if (!Array.isArray(result?.data)) throw new Error('搜索结果格式异常');
+          for (const it of result.data) {
+            if (!/^\d+$/.test(it?.id) || seen.has(String(it.id))) continue;
+            const type = toNum(it.illustType);
+            if (type != null && !job.options.types.includes(type)) continue;
+            seen.add(String(it.id));
+            mergeCache(it);
+            state.items.push(it);
+          }
+          if (!result.data.length || p >= result.lastPage) finished.add(source.path);
         }
-        if (!im.data.length || p >= im.lastPage) break;
-        if (p < pageTo) checkpoint(p + 1);
+        if (sources.every(s => finished.has(s.path))) break;
+        if (p < pageTo) checkpoint(p + 1, [...finished]);
       }
       checkpoint(null);
     });
   }
 
   function fillData(force = false) {
-    const list = force === true ? state.items.slice() : state.items.filter(missing);
+    const list = state.items.filter(it => force === true || missing(it));
     if (!list.length || active) return;
     const route = location.href;
     $('pxs-settings').dataset.open = '0';
@@ -1115,14 +1186,44 @@
   }
   $('pxs-dlrow').hidden = !canDownload;
   const compact = matchMedia('(max-width:800px),(max-height:540px)');
+  const grip = $('pxs-resize');
+  let drag;
+  function setSize(w, h) {
+    el.panel.style.setProperty('--panel-w', clamp(w, 420, innerWidth - 34) + 'px');
+    el.panel.style.setProperty('--panel-h', clamp(h, 360, innerHeight - 90) + 'px');
+  }
+  grip.onpointerdown = e => {
+    if (e.button !== 0 || drag || compact.matches) return;
+    grip.setPointerCapture(e.pointerId);
+    drag = { id:e.pointerId, x:e.clientX, y:e.clientY, w:el.panel.offsetWidth, h:el.panel.offsetHeight };
+    e.preventDefault();
+  };
+  grip.onpointermove = e => {
+    if (drag?.id === e.pointerId) setSize(drag.w + drag.x - e.clientX, drag.h + drag.y - e.clientY);
+  };
+  grip.onlostpointercapture = () => { drag = null; };
+  grip.ondblclick = () => {
+    el.panel.style.removeProperty('--panel-w');
+    el.panel.style.removeProperty('--panel-h');
+  };
+  grip.onkeydown = e => {
+    const delta = {ArrowLeft:[20,0],ArrowRight:[-20,0],ArrowUp:[0,20],ArrowDown:[0,-20]}[e.key];
+    if (!delta) return;
+    e.preventDefault();
+    setSize(el.panel.offsetWidth + delta[0], el.panel.offsetHeight + delta[1]);
+  };
   function layout() {
+    if (el.panel.hidden) return;
+    const small = !compact.matches && (el.panel.offsetWidth < 820 || el.panel.offsetHeight < 490);
+    el.panel.dataset.small = small ? '1' : '0';
     const controls = $('pxs-controls');
     const settings = $('pxs-settings');
-    if (compact.matches) $('pxs-sheet-close').after(controls);
-    else settings.before(controls);
+    const inSettings = compact.matches || small;
+    if (inSettings && controls.parentElement !== settings) $('pxs-sheet-close').after(controls);
+    if (!inSettings && controls.parentElement === settings) settings.before(controls);
   }
   compact.addEventListener('change', layout);
-  layout();
+  new ResizeObserver(layout).observe(el.panel);
   $('pxs-sheet-close').onclick = () => { $('pxs-settings').dataset.open = '0'; };
 
   function renderSaveMode() {
@@ -1153,7 +1254,9 @@
   $('pxs-dir').value = cfg.saveDir;
   $('pxs-ask').checked = !!cfg.askPath;
   $('pxs-tpl').value = cfg.template;
-  $('pxs-f-r18').checked = !!cfg.filterR18;
+  $('pxs-age-' + cfg.age).checked = true;
+  const typeInputs = [...root.querySelectorAll('.pxs-types input')];
+  for (const input of typeInputs) input.checked = cfg.types.includes(Number(input.value));
   $('pxs-f-ai').checked = !!cfg.filterAI;
   el.jitter.textContent = '实际 ' + rangeText();
   renderSortUI();
@@ -1206,16 +1309,17 @@
     if (!active && state.items.length) { state.page = 1; rebuild(); }
   });
 
-  function onFilterChange() {
-    cfg.filterR18 = $('pxs-f-r18').checked;
+  $('pxs-filters').addEventListener('change', e => {
+    if (typeInputs.includes(e.target)) {
+      cfg.types = typeInputs.filter(input => input.checked).map(input => Number(input.value));
+    }
+    cfg.age = root.querySelector('input[name="pxs-age"]:checked').value;
     cfg.filterAI = $('pxs-f-ai').checked;
     showResume();
     persist();
     log('筛选已改为：' + filterText() + '（需重新抓取生效）');
-    if (state.items.length) setStatus('筛选已变更，点「开始抓取」重新获取');
-  }
-  $('pxs-f-r18').addEventListener('change', onFilterChange);
-  $('pxs-f-ai').addEventListener('change', onFilterChange);
+    updatePending();
+  });
 
   root.querySelectorAll('input[name="pxs-sm"]').forEach(r => {
     r.addEventListener('change', () => {
@@ -1294,7 +1398,7 @@
   function togglePanel(open) {
     el.panel.hidden = open === undefined ? !el.panel.hidden : !open;
     $('pxs-settings').dataset.open = '0';
-    if (!el.panel.hidden) syncKeyword();
+    if (!el.panel.hidden) { syncKeyword(); layout(); }
   }
   el.fab.addEventListener('click', () => togglePanel());
   $('pxs-close').addEventListener('click', () => togglePanel(false));
@@ -1308,6 +1412,7 @@
     return kw;
   }
 
+  if ('remember' in savedConfig || 'recent' in savedConfig) persist();
   const cacheReady = initCache();
   showResume();
 
@@ -1345,6 +1450,7 @@
     active?.controller.abort();
     busy(null);
     state.keyword = syncKeyword();
+    state.applied = undefined;
     state.items = [];
     state.page = 1;
     rebuild();
@@ -1356,7 +1462,8 @@
   setInterval(syncRoute, 1200);
 
   syncKeyword();
-  log('v2.0.0 已加载 · 关键词：' + (currentKeyword() || '(无)') + ' · ' + pageText() + ' · ' + filterText());
+  updatePending();
+  log('v2.2.1 已加载 · 关键词：' + (currentKeyword() || '(无)') + ' · ' + pageText() + ' · ' + filterText());
   log('首次使用：设置 → 使用指引；缺数值时点「补全数据」。');
 
 })();
