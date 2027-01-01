@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pixiv 收藏排序
 // @namespace    dsh.pixiv.sort
-// @version      1.0.2
+// @version      2.0.0
 // @description  pixiv 标签搜索页按收藏数/浏览量重排结果，支持 R-18/AI 筛选、阈值过滤、页码范围、一键保存原图
 // @downloadURL  https://cdn.jsdelivr.net/gh/Arletaaa/pixiv-sort@main/pixiv-sort.user.js
 // @updateURL    https://cdn.jsdelivr.net/gh/Arletaaa/pixiv-sort@main/pixiv-sort.user.js
@@ -18,8 +18,8 @@
 
   /* ================= 配置 ================= */
   const CFG_KEY = 'pxs.cfg.v6';
-  const COUNT_KEY = 'pxs.counts.v6';
-  const LEGACY_COUNT_KEY = 'pxs.counts.v5';
+  const COUNT_KEY = 'pxs.counts.v7';
+  const LEGACY_COUNT_KEY = 'pxs.counts.v6';
   const COUNT_TTL = 7 * 864e5;   // 缓存有效期
   const COUNT_MAX = 5000;        // 缓存条数上限
 
@@ -42,39 +42,95 @@
     try { const v = JSON.parse(localStorage.getItem(k) || 'null'); return v == null ? dflt : v; }
     catch (e) { return dflt; }
   }
-  const cfg = Object.assign({}, DEF, readJson(CFG_KEY, {}));
-  const persist = () => { try { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch (e) {} };
+  const savedConfig = readJson(CFG_KEY, {});
+  const cfg = Object.assign({}, DEF, savedConfig);
+  const persist = () => { try { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch (e) { log('设置未保存 ' + e.message); } };
 
   // 老配置只有 pages（单值），迁移成 1..N
-  if (cfg.pageFrom == null || cfg.pageTo == null) {
+  if (savedConfig.pages && savedConfig.pageFrom == null) {
     const n = Math.min(50, Math.max(1, Number(cfg.pages) || 1));
     cfg.pageFrom = 1;
     cfg.pageTo = n;
   }
 
-  // 缓存升级：v5 的 {c,t} → v6 的 {b,v,t}
-  let counts = readJson(COUNT_KEY, null);
-  if (!counts) {
-    const old = readJson(LEGACY_COUNT_KEY, {});
-    counts = {};
-    for (const k of Object.keys(old)) {
-      const v = old[k];
-      if (v && typeof v.t === 'number') counts[k] = { b: Number(v.c) || 0, v: 0, t: v.t };
+  let counts = {};
+  let cacheDB;
+  const dirty = new Set();
+  function persistCounts(clear = false) {
+    if (!cacheDB) {
+      try { localStorage.setItem(COUNT_KEY, JSON.stringify(counts)); }
+      catch (e) { log('仅使用内存缓存 ' + e.message); }
+      dirty.clear();
+      return;
+    }
+    if (!dirty.size && !clear) return;
+    const batch = [...dirty];
+    dirty.clear();
+    try {
+      const tx = cacheDB.transaction('metrics','readwrite');
+      const store = tx.objectStore('metrics');
+      tx.onabort = () => {
+        batch.forEach(id => dirty.add(id));
+        log('缓存写入失败 ' + tx.error?.message);
+      };
+      if (clear) store.clear();
+      for (const id of batch) {
+        if (counts[id]) store.put(counts[id],id);
+        else store.delete(id);
+      }
+    } catch (e) {
+      batch.forEach(id => dirty.add(id));
+      log('缓存写入失败 ' + e.message);
     }
   }
-  const persistCounts = () => { try { localStorage.setItem(COUNT_KEY, JSON.stringify(counts)); } catch (e) {} };
+
+  async function initCache() {
+    try {
+      const data = await new Promise((resolve,reject) => {
+        const req = indexedDB.open('pxs.metrics',1);
+        req.onupgradeneeded = () => req.result.createObjectStore('metrics');
+        req.onerror = req.onblocked = () => reject(new Error('无法打开缓存'));
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction('metrics');
+          const store = tx.objectStore('metrics');
+          const keys = store.getAllKeys();
+          const values = store.getAll();
+          tx.onabort = () => reject(tx.error);
+          tx.oncomplete = () => resolve({db, keys:keys.result, values:values.result});
+        };
+      });
+      cacheDB = data.db;
+      data.keys.forEach((id,i) => { counts[id] = data.values[i]; });
+    } catch (e) {
+      counts = readJson(COUNT_KEY,{});
+      log('IndexedDB 不可用，使用本地存储');
+    }
+    if (!readJson('pxs.migrated.v7',false)) {
+      for (const [id,row] of Object.entries(readJson(LEGACY_COUNT_KEY,{}))) {
+        if (!counts[id] && (row?.b > 0 || row?.v > 0)) {
+          counts[id] = {b:row.b || null,v:row.v || null,t:row.t};
+          dirty.add(id);
+        }
+      }
+      persistCounts();
+      try { localStorage.setItem('pxs.migrated.v7','true'); }
+      catch (e) { log('无法标记旧缓存迁移'); }
+    }
+    pruneCounts();
+    updateCacheAdv();
+  }
 
   const state = { items: [], shown: [], page: 1, keyword: null, running: false, dirHandle: null };
 
   /* ================= 工具 ================= */
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-  const fmt = n => Number(n || 0).toLocaleString('en-US');
+  const fmt = n => n == null ? "—" : Number(n).toLocaleString('en-US');
 
   function toNum(v) {
-    if (typeof v === 'number' && isFinite(v)) return v;
-    if (typeof v === 'string') { const n = parseInt(v.replace(/[^\d]/g, ''), 10); return isFinite(n) ? n : 0; }
-    return 0;
+    if (typeof v === 'string' && /^\d+$/.test(v)) v = Number(v);
+    return Number.isSafeInteger(v) && v >= 0 ? v : null;
   }
   function delay() {
     const base = Math.max(0, cfg.interval);
@@ -97,7 +153,7 @@
   const sortName = k => (k === 'view' ? '浏览量' : '收藏数');
 
   function currentKeyword() {
-    const m = location.pathname.match(/^\/tags\/([^/]+)/);
+    const m = location.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]+)?\/)?tags\/([^/]+)/i);
     if (!m) return null;
     try { const k = decodeURIComponent(m[1]).trim(); return k || null; } catch (e) { return m[1]; }
   }
@@ -108,59 +164,48 @@
     let removed = 0;
     for (const k of Object.keys(counts)) {
       const v = counts[k];
-      if (!v || typeof v.t !== 'number' || now - v.t > COUNT_TTL) { delete counts[k]; removed++; }
+      if (!v || typeof v.t !== 'number' || now - v.t >= (v.ttl || COUNT_TTL)) { dirty.add(k); delete counts[k]; removed++; }
     }
     const keys = Object.keys(counts);
     if (keys.length > COUNT_MAX) {
       keys.sort((a, b) => (counts[a].t || 0) - (counts[b].t || 0));
-      for (const k of keys.slice(0, keys.length - COUNT_MAX)) { delete counts[k]; removed++; }
+      for (const k of keys.slice(0, keys.length - COUNT_MAX)) { dirty.add(k); delete counts[k]; removed++; }
     }
     if (removed) persistCounts();
     return { removed, left: Object.keys(counts).length };
   }
 
   /* ================= 数据取值 ================= */
-  function pickBookmark(it) {
-    if (it && it.bookmarkCount !== undefined && it.bookmarkCount !== null) return toNum(it.bookmarkCount);
-    if (it && it.bookmarkData && it.bookmarkData.count !== undefined) return toNum(it.bookmarkData.count);
-    return 0;
-  }
-  function pickView(it) {
-    if (it && it.viewCount !== undefined && it.viewCount !== null) return toNum(it.viewCount);
-    return 0;
-  }
   function dataOf(it) {
     return {
-      b: it.__b !== undefined ? it.__b : pickBookmark(it),
-      v: it.__v !== undefined ? it.__v : pickView(it),
+      b: it.__b ?? toNum(it.bookmarkCount ?? it.bookmarkData?.count),
+      v: it.__v ?? toNum(it.viewCount),
     };
   }
-  const metricOf = (it, key) => { const d = dataOf(it); return key === 'view' ? d.v : d.b; };
-  const maxMetric = key => state.items.reduce((m, it) => Math.max(m, metricOf(it, key)), 0);
+  const metricOf = (it, key) => dataOf(it)[key === 'view' ? 'v' : 'b'];
+  const filtering = () => cfg.minEnabled && cfg.minValue > 0;
+  const missing = it => metricOf(it, cfg.sortKey) == null ||
+    (filtering() && metricOf(it, cfg.minKey) == null);
 
-  /* ================= 排序 + 过滤 + 渲染 ================= */
+  function mergeCache(it) {
+    const row = counts[it.id];
+    if (!row || Date.now() - row.t >= (row.ttl || COUNT_TTL)) return;
+    const d = dataOf(it);
+    it.__b = d.b ?? toNum(row.b);
+    it.__v = d.v ?? toNum(row.v);
+  }
+
   function rebuild() {
-    const key = cfg.sortKey;
-    const list = state.items.slice().sort((a, b) => metricOf(b, key) - metricOf(a, key));
-
-    let out = list;
-    const mk = cfg.minKey;
-    const hasMetric = state.items.some(it => metricOf(it, mk) > 0);
-    if (cfg.minEnabled && cfg.minValue > 0) {
-      if (hasMetric) {
-        out = list.filter(it => metricOf(it, mk) >= cfg.minValue);
-      } else {
-        log('阈值过滤已跳过：缺少「' + sortName(mk) + '」数据');
-        setStatus('阈值过滤需要数据，请先点「补全数据」');
-      }
-    }
-
-    state.shown = out;
+    $('pxs-confirm').hidden = $('pxs-cancel').hidden = true;
+    const score = it => metricOf(it, cfg.sortKey) ?? -1;
+    state.shown = state.items.filter(it => !filtering() ||
+      (metricOf(it, cfg.minKey) ?? -1) >= cfg.minValue).sort((a, b) => score(b) - score(a));
+    const n = state.items.filter(missing).length;
+    el.fill.hidden = !n || state.running;
+    el.fill.textContent = '补全数据 (' + n + ')';
     renderPage();
-
-    if (!state.running && state.items.length && !out.length) {
-      setStatus('阈值过滤后没有结果，降低阈值或关闭过滤');
-    }
+    setStatus(summary() + ' · 显示 ' + state.shown.length + '/' + state.items.length +
+      (n ? ' · 缺数据 ' + n + ' 条，排序或筛选可能不完整' : ''));
   }
 
   function summary() {
@@ -250,7 +295,6 @@
     return card;
   }
 
-  /* ================= 样式 ================= */
   const CSS = `
   #pxs-root{position:fixed;inset:0;pointer-events:none;z-index:2147483647;
     --ink:#101216;--muted:#6b7280;--line:#e8eaef;--soft:#f6f7f9;--accent:#0f62fe;--danger:#d93025;
@@ -353,6 +397,47 @@
   #pxs-logbox{border-top:1px solid var(--line);max-height:132px;overflow:auto;background:#fcfcfd}
   #pxs-logbox summary{padding:6px 18px;font-size:11px;color:#98a0ac;cursor:pointer;letter-spacing:.06em}
   #pxs-log{margin:0;padding:0 18px 10px;font:11px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;color:#8b939f;white-space:pre-wrap}
+  #pxs-root [hidden]{display:none!important}
+  #pxs-root button:disabled{opacity:.5;cursor:default}
+  #pxs-root .pxs-btn-primary,#pxs-root .pxs-seg button[data-on="1"]{color:white}
+  #pxs-root .pxs-dl:focus-visible{opacity:1}
+  #pxs-statusbar{flex-wrap:wrap}
+  #pxs-status{flex:1 1 140px;overflow-wrap:anywhere}
+  #pxs-dirbox{flex-wrap:wrap}
+  #pxs-grid,#pxs-settings,#pxs-logbox{overscroll-behavior:contain}
+  #pxs-sheet-close{display:none}
+  @media (hover:none),(pointer:coarse),(max-width:800px){
+    #pxs-root .pxs-dl{opacity:1}
+    #pxs-root button,#pxs-root select,#pxs-root label{min-height:44px}
+    #pxs-root button{min-width:44px;touch-action:manipulation}
+    #pxs-root input:not([type=checkbox],[type=radio]){font-size:16px;min-height:40px}
+    #pxs-root .pxs-picker{max-height:90%}
+  }
+  @media (max-width:800px),(max-height:540px){
+    html:has(#pxs-panel:not([hidden])),body:has(#pxs-panel:not([hidden])){overflow:hidden}
+    #pxs-fab{bottom:calc(16px + env(safe-area-inset-bottom));right:16px}
+    #pxs-root #pxs-panel{inset:0;width:100%;height:100vh;height:100dvh;border:none;border-radius:0;
+      padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+    #pxs-head,#pxs-controls,#pxs-statusbar,#pxs-foot{padding:5px 10px;gap:6px}
+    #pxs-head .pxs-brand,#pxs-head .pxs-grow,#pxs-statusbar .pxs-grow,.pxs-sep{display:none}
+    #pxs-kw{flex:1;min-width:0;max-width:none}
+    #pxs-head .pxs-btn{padding:5px 9px}
+    #pxs-settings{position:absolute;bottom:0;left:0;right:0;z-index:3;max-height:90%;padding:0 14px calc(14px + env(safe-area-inset-bottom));
+      box-shadow:0 0 0 100vmax #08152b66;border-radius:18px 18px 0 0}
+    #pxs-sheet-close{display:block;position:sticky;top:0;z-index:1;flex:none}
+    #pxs-controls{padding:0 0 10px;gap:6px}
+    #pxs-controls label,.pxs-row label,.pxs-row{gap:6px;flex-wrap:wrap;max-width:100%}
+    #pxs-settings input[type=text]{max-width:100%}
+    #pxs-grid{min-height:0;grid-template-columns:repeat(auto-fill,minmax(min(42%,150px),1fr));padding:10px;gap:12px}
+    #pxs-foot{gap:8px}
+    #pxs-statusbar{max-height:30%;overflow:auto;flex-shrink:0}
+    #pxs-logbox summary{padding:6px 12px}
+  }
+  @media (prefers-color-scheme:dark){
+    #pxs-panel,#pxs-fab{color-scheme:light;background:#171a20;color:#edf1f8;--ink:#edf1f8;--muted:#b3bbcb;--line:#373d49;--soft:#242935;--accent:#356fec}
+    #pxs-root :is(.pxs-btn:not(.pxs-btn-primary),.pxs-num,.pxs-sel,.pxs-guide,.pxs-badge,.pxs-pg,.pxs-dl,.pxs-picker,.pxs-picker button,.pxs-seg button:not([data-on="1"]),#pxs-settings,#pxs-settings input,#pxs-logbox,#pxs-kw,#pxs-fill){background:#222834;color:#e0e7f3}
+    #pxs-root .pxs-title{color:var(--ink)}
+  }
   `;
 
   /* ================= DOM ================= */
@@ -380,16 +465,17 @@
           '<label class="pxs-check"><input id="pxs-f-ai" type="checkbox"> 屏蔽 AI 作品</label>' +
         '</span>' +
       '</div>' +
-      '<div id="pxs-settings">' +
+      '<div id="pxs-settings"><button id="pxs-sheet-close" class="pxs-btn pxs-btn-primary">完成设置</button>' +
+        '<div class="pxs-row"><label><input type="checkbox" id="pxs-remember">记住最近 10 个标签（关闭即清除）</label><span id="pxs-history" class="pxs-row"></span></div>' +
         '<details class="pxs-guide">' +
           '<summary>使用指引</summary>' +
           '<ol>' +
             '<li>在标签搜索页打开（如 <code>/tags/初音ミク/artworks</code>），点右下角「收藏排序」。</li>' +
             '<li>点「开始抓取」：按当前 R-18 / AI 筛选与页码范围取结果，页数越多等待越久。</li>' +
             '<li>「设置 → 排序依据」切换收藏数 / 浏览量，切换即时重排，不重新请求。</li>' +
-            '<li>若角标全是 0，说明接口没返回数值：点状态栏右侧「补全数据」，逐条补一次（缓存 7 天）。</li>' +
+            '<li>若角标显示 —，说明接口没返回数值：点状态栏右侧「补全数据」，逐条补一次（缓存最长 7 天）。</li>' +
             '<li>下载原图：鼠标悬停缩略图，点「⬇ 原图」；多页作品会先让你选 p0…pN。</li>' +
-            '<li>要存到固定文件夹：设置 → 指定文件夹 → 选择文件夹（Chrome 重启后需点一次「重新授权」）。</li>' +
+            '<li>要存到固定文件夹：设置 → 指定文件夹 → 选择文件夹（浏览器重启后需点一次「重新授权」）。</li>' +
           '</ol>' +
         '</details>' +
         '<div class="pxs-row">' +
@@ -408,11 +494,11 @@
           '</select>' +
           '<span>≥</span>' +
           '<input id="pxs-min-val" class="pxs-num pxs-num-wide" type="number" min="0" step="100" value="0">' +
-          '<span class="pxs-hint">数据缺失时不会误过滤，需先点「补全数据」</span>' +
+          '<span class="pxs-hint">缺失阈值数据的作品暂不显示，需先点「补全数据」</span>' +
         '</div>' +
         '<div class="pxs-row">' +
           '<span>保存位置</span>' +
-          '<label><input type="radio" name="pxs-sm" value="download"> Chrome 下载目录</label>' +
+          '<label><input type="radio" name="pxs-sm" value="download"> 浏览器下载目录</label>' +
           '<label><input type="radio" name="pxs-sm" value="dir"> 指定文件夹（绝对路径）</label>' +
         '</div>' +
         '<div class="pxs-row"><div id="pxs-dirbox">' +
@@ -424,7 +510,7 @@
         '<div class="pxs-row" id="pxs-dlrow">' +
           '<label>子目录 <input id="pxs-dir" type="text" placeholder="pixiv"></label>' +
           '<label><input id="pxs-ask" type="checkbox"> 每次询问保存位置</label>' +
-          '<span class="pxs-hint">仅「Chrome 下载目录」模式生效</span>' +
+          '<span class="pxs-hint">仅「浏览器下载目录」模式生效</span>' +
         '</div>' +
         '<div class="pxs-row">' +
           '<label>文件名 <input id="pxs-tpl" type="text" placeholder="{title}_{id}"></label>' +
@@ -433,13 +519,15 @@
         '<div class="pxs-row">' +
           '<span>本地缓存</span>' +
           '<span id="pxs-cacheadv" class="pxs-hint">—</span>' +
-          '<button id="pxs-clearcache" class="pxs-btn pxs-btn-sm">清除缓存</button>' +
-          '<span class="pxs-hint">只存作品 ID 与数值，7 天过期</span>' +
+          '<button id="pxs-refresh" class="pxs-btn">刷新全部数据</button><button id="pxs-clearcache" class="pxs-btn pxs-btn-sm">清除缓存</button>' +
+          '<span class="pxs-hint">只存作品 ID 与数值，最长 7 天过期</span>' +
         '</div>' +
       '</div>' +
-      '<div id="pxs-statusbar"><span id="pxs-status">就绪</span><span class="pxs-grow"></span>' +
-        '<span id="pxs-dl" hidden title="点击清零">已下载 0/0</span>' +
-        '<button id="pxs-fill" hidden>补全数据</button></div>' +
+      '<div id="pxs-statusbar"><span id="pxs-status" role="status">就绪</span><span class="pxs-grow"></span>' +
+        '<button id="pxs-dl" hidden title="全部结束后点击清零"></button><button id="pxs-dlstop" class="pxs-btn" hidden>取消排队</button><button id="pxs-retry" class="pxs-btn" hidden>重试失败项</button>' +
+        '<button class="pxs-btn" id="pxs-pause" hidden>暂停</button><button class="pxs-btn" id="pxs-stop" hidden>停止</button>' +
+        '<button id="pxs-resume" class="pxs-btn" hidden>继续抓取</button><button id="pxs-confirm" class="pxs-btn" hidden>确认补全</button><button id="pxs-cancel" class="pxs-btn" hidden>取消</button><button id="pxs-fill" hidden>补全数据</button></div>' +
+      '<div id="pxs-manual" style="max-height:15%;overflow:auto;overflow-wrap:anywhere"></div>' +
       '<div id="pxs-grid"></div>' +
       '<footer id="pxs-foot">' +
         '<button id="pxs-prev" class="pxs-pg">‹</button>' +
@@ -466,15 +554,21 @@
   const setStatus = t => { el.status.textContent = t; };
 
   /* ================= 下载计数 ================= */
-  const dlStat = { done: 0, fail: 0, total: 0 };
+  const dlStat = { done: 0, submitted: 0, fail: 0, cancelled: 0, total: 0 };
+  const failed = [];
+  const pending = new Set();
   function renderDl() {
     const chip = $('pxs-dl');
     if (!chip) return;
     if (!dlStat.total) { chip.hidden = true; return; }
     chip.hidden = false;
     chip.dataset.fail = dlStat.fail ? '1' : '0';
-    chip.dataset.busy = (dlStat.done + dlStat.fail < dlStat.total) ? '1' : '0';
-    chip.textContent = '已下载 ' + dlStat.done + '/' + dlStat.total + (dlStat.fail ? ' · 失败 ' + dlStat.fail : '');
+    const left = dlStat.total - dlStat.done - dlStat.submitted - dlStat.fail - dlStat.cancelled;
+    chip.dataset.busy = left ? '1' : '0';
+    chip.textContent = [['已保存',dlStat.done],['已提交',dlStat.submitted],['等待手动保存',dlStat.fail],
+      ['已取消',dlStat.cancelled],['处理中',left]].filter(pair=>pair[1]).map(pair=>pair.join(' ')).join(' · ');
+    $('pxs-dlstop').hidden = !pending.size;
+    $('pxs-retry').hidden = !failed.length;
   }
 
   const updateCacheAdv = () => { $('pxs-cacheadv').textContent = '已缓存 ' + Object.keys(counts).length + ' 条'; };
@@ -484,20 +578,20 @@
     const m = document.querySelector('meta[name="csrf-token"]');
     return (m && m.content) || '';
   }
-  async function getJson(url) {
+  async function getJson(url, signal) {
     const headers = { Accept: 'application/json' };
     const tk = csrfToken();
     if (tk) headers['x-csrf-token'] = tk;
-    const res = await fetch(url, { credentials: 'include', headers, cache: 'no-store' });
+    const res = await fetch(url, { credentials: 'include', headers, cache: 'no-store', signal: signal || AbortSignal.timeout(20000) });
     const text = await res.text();
     let json = null;
     try { json = JSON.parse(text); } catch (e) { /* 非 JSON，通常是被重定向到登录/错误页 */ }
-    return { status: res.status, json };
+    return { status: res.status, json, retry: res.headers.get('Retry-After') };
   }
 
   // 筛选是服务端参数：先清掉继承来的 mode / ai_type，再按开关重新写入
-  function searchUrl(kw, p) {
-    const qs = new URLSearchParams(location.search);
+  function searchUrl(kw, p, options) {
+    const qs = new URLSearchParams(options.search);
     qs.delete('p');
     qs.delete('mode');
     qs.delete('ai_type');
@@ -506,153 +600,250 @@
     if (!qs.has('order')) qs.set('order', 'date_d');
     if (!qs.has('s_mode')) qs.set('s_mode', 's_tag');
     if (!qs.has('type')) qs.set('type', 'all');
-    if (cfg.filterR18) qs.set('mode', 'safe');
-    if (cfg.filterAI) qs.set('ai_type', '1');   // 1 = 非 AI 生成
+    if (options.filterR18) qs.set('mode', 'safe');
+    if (options.filterAI) qs.set('ai_type', '1');   // 1 = 非 AI 生成
     return '/ajax/search/artworks/' + encodeURIComponent(kw) + '?' + qs.toString();
   }
 
-  async function fetchPage(kw, p) {
-    let backoff = 1000, lastErr = null;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      const t0 = performance.now();
-      let r = null;
-      try {
-        r = await getJson(searchUrl(kw, p));
-        log('p' + p + ' #' + attempt + ' → ' + r.status + ' · ' + Math.round(performance.now() - t0) + 'ms');
-      } catch (e) {
-        lastErr = e;
-        log('p' + p + ' 网络错误：' + e.message);
-      }
-      if (r && r.status === 200 && r.json && !r.json.error) return r;
-      if (r) {
-        lastErr = new Error((r.status === 429 || r.status === 403)
-          ? '第 ' + p + ' 页被限流（HTTP ' + r.status + '）'
-          : '第 ' + p + ' 页 HTTP ' + r.status + (r.json && r.json.message ? '：' + r.json.message : ''));
-      }
-      if (attempt < 3) { log('重试 ' + attempt + '/3 · ' + backoff + 'ms 后'); await sleep(backoff); backoff *= 2; }
+  let active;
+  let cooldownUntil = 0;
+  function busy(job) {
+    active = job;
+    showResume();
+    state.running = !!job;
+    for (const id of ['run','interval','from','to','f-ai','f-r18','clearcache','refresh']) {
+      $('pxs-' + id).disabled = !!job;
     }
-    throw lastErr || new Error('第 ' + p + ' 页抓取失败');
-  }
-
-  /* ================= 抓取 ================= */
-  async function run() {
-    if (state.running) { setStatus('正在抓取中…'); return; }
-    const kw = currentKeyword();
-    if (!kw) { setStatus('当前不是标签搜索页（/tags/关键词）'); return; }
-
-    readRange();
-    cfg.interval = clamp(Number($('pxs-interval').value) || 0, 0, 60000);
-    persist();
-    el.jitter.textContent = '实际 ' + rangeText();
-
-    state.running = true;
-    state.keyword = kw;
-    state.items = [];
-    state.shown = [];
-    state.page = 1;
-    el.grid.innerHTML = '';
+    $('pxs-pause').hidden = $('pxs-stop').hidden = !job;
+    $('pxs-pause').textContent = '暂停';
+    $('pxs-confirm').hidden = $('pxs-cancel').hidden = true;
     el.fill.hidden = true;
-    setStatus('开始抓取 · ' + pageText() + ' · ' + filterText());
-    log('范围 ' + pageText() + '，筛选 mode=' + (cfg.filterR18 ? 'safe' : '(未设置)') + '，ai_type=' + (cfg.filterAI ? '1' : '(未设置)'));
-
-    const t0 = performance.now();
-    try {
-      const map = new Map();
-      let lastPage = Infinity, total = 0;
-      for (let p = cfg.pageFrom; p <= cfg.pageTo && p <= lastPage; p++) {
-        if (p > cfg.pageFrom) await sleep(delay());
-        const r = await fetchPage(kw, p);
-        const body = (r.json && r.json.body) || {};
-        const im = body.illustManga || body.illust || body.manga || {};
-        const list = im.data || [];
-        total = im.total || total;
-        lastPage = im.lastPage || lastPage;
-        if (!list.length) { log('p' + p + ' 空页，提前结束'); break; }
-        for (const it of list) if (!map.has(String(it.id))) map.set(String(it.id), it);
-        setStatus('抓取中 ' + p + '/' + Math.min(cfg.pageTo, lastPage) + ' 页 · 已收 ' + map.size + ' 条');
-      }
-
-      state.items = [...map.values()];
-      const first = state.items[0];
-      if (first) log('字段自检：' + Object.keys(first).slice(0, 24).join(', '));
-
-      const needB = maxMetric('bookmark') === 0;
-      const needV = maxMetric('view') === 0;
-      const activeNeed = (cfg.sortKey === 'view' ? needV : needB) || (cfg.minEnabled && (cfg.minKey === 'view' ? needV : needB));
-
-      rebuild();
-
-      if (state.items.length && activeNeed) {
-        log('接口未提供排序所需的数值 → 需补全数据');
-        el.fill.hidden = false;
-        el.fill.textContent = '补全数据（' + state.items.length + ' 次请求）';
-        setStatus('缺少数值，点右侧「补全数据」后才能精确排序/过滤');
-      } else if (state.items.length) {
-        const empty = state.shown.length === 0;
-        setStatus('完成 · ' + state.shown.length + '/' + state.items.length + ' 条 · ' + summary()
-          + (empty ? ' · 阈值过滤后为空' : '') + ' · ' + ((performance.now() - t0) / 1000).toFixed(1) + 's');
-      } else {
-        setStatus('没有结果，检查关键词或筛选条件');
-      }
-    } catch (e) {
-      setStatus('失败：' + e.message);
-      log('中止：' + e.message);
-    } finally {
-      state.running = false;
-    }
   }
 
-  /* ================= 补全数据 ================= */
-  async function fillData() {
-    if (state.running) return;
-    if (!state.items.length) return;
-    const list = state.items.slice();
-    const eta = Math.ceil(list.length * cfg.interval / 1000);
-    if (!confirm('将逐个请求 ' + list.length + ' 个作品详情（一次拿到收藏数与浏览量），间隔随机在 ' + rangeText() + '。\n预计约 ' + eta + ' 秒，继续？')) return;
-
-    state.running = true;
-    el.fill.disabled = true;
-    let done = 0, fail = 0;
-    try {
-      for (const it of list) {
-        const id = String(it.id);
-        const c = counts[id];
-        if (c && Date.now() - c.t < COUNT_TTL) {
-          it.__b = c.b || 0;
-          it.__v = c.v || 0;
-          done++;
+  function check(job) {
+    if (active !== job || job.url !== location.href || job.signal.aborted) {
+      throw new DOMException('已停止', 'AbortError');
+    }
+  }
+  async function wait(job, ms = 0) {
+    const end = Date.now() + ms;
+    while (job.paused || Date.now() < end) {
+      check(job);
+      await sleep(job.paused ? 150 : Math.min(150, end - Date.now()));
+    }
+    check(job);
+  }
+  function pause(job, message) {
+    job.paused = true;
+    $('pxs-pause').textContent = '继续';
+    setStatus(message);
+  }
+  async function request(job, url) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await wait(job);
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      job.signal.addEventListener('abort', abort);
+      const timer = setTimeout(abort, 20000);
+      let response;
+      try {
+        response = await getJson(url, controller.signal);
+      } catch (error) {
+        check(job);
+        log('请求未完成 ' + error.message);
+      } finally {
+        clearTimeout(timer);
+        job.signal.removeEventListener('abort', abort);
+      }
+      await wait(job);
+      if (response) {
+        const { status, json, retry } = response;
+        if (status === 200 && json?.body && !json.error) return json.body;
+        if (status === 401 || status === 403 || (status === 200 && !json)) {
+          throw Object.assign(new Error('请检查登录和访问权限 HTTP ' + status), { fatal: true });
+        }
+        if (status === 429) {
+          const ms = retry && (/^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now());
+          const cooldown = ms > 0 ? ms : 30000 * (attempt + 1);
+          job.until = cooldownUntil = Date.now() + cooldown;
+          pause(job, '请求受限，' + Math.ceil(cooldown / 1000) + ' 秒后可继续');
+          await wait(job);
           continue;
         }
-        try {
-          const r = await getJson('/ajax/illust/' + id + '?lang=zh');
-          const body = r.json && r.json.body;
-          it.__b = body ? pickBookmark(body) : 0;
-          it.__v = body ? pickView(body) : 0;
-          counts[id] = { b: it.__b, v: it.__v, t: Date.now() };
-        } catch (e) { it.__b = 0; it.__v = 0; fail++; }
-        done++;
-        if (done % 20 === 0) persistCounts();
-        setStatus('补全数据 ' + done + '/' + list.length + (fail ? ' · 失败 ' + fail : ''));
-        await sleep(delay());
+        if (status < 500) throw new Error(json?.message || '无有效数据 HTTP ' + status);
       }
-      persistCounts();
-      pruneCounts();
-      updateCacheAdv();
-
-      const okB = list.filter(it => it.__b > 0).length;
-      const okV = list.filter(it => it.__v > 0).length;
-      log('补全完成：收藏数 ' + okB + '/' + list.length + '，浏览量 ' + okV + '/' + list.length);
-
-      state.page = 1;
-      rebuild();
-      el.fill.hidden = true;
-      setStatus('已按' + sortName(cfg.sortKey) + '排序 · ' + state.shown.length + '/' + state.items.length + ' 条' + (fail ? '（' + fail + ' 个失败）' : ''));
-    } catch (e) {
-      setStatus('补全失败：' + e.message);
-    } finally {
-      state.running = false;
-      el.fill.disabled = false;
+      if (attempt < 2) await wait(job, 1000 * 2 ** attempt);
     }
+    throw new Error('多次请求失败');
+  }
+
+  async function execute(work) {
+    if (active || !currentKeyword()) return;
+    if (cooldownUntil > Date.now()) return setStatus("请求受限，请稍后再试");
+    const controller = new AbortController();
+    const job = { controller, signal: controller.signal, url: location.href, kw: currentKeyword(),
+      options: { ...cfg, search: location.search } };
+    busy(job);
+    let message = '';
+    try {
+      await cacheReady;
+      check(job);
+      await work(job);
+      if (job.failures) message = job.failures + ' 条更新失败，已保留可用数据';
+    } catch (e) {
+      message = e.name === 'AbortError' ? '已停止' : '任务中断 ' + e.message;
+    } finally {
+      if (active === job) {
+        busy(null);
+        state.page = 1;
+        rebuild();
+        if (message) setStatus(message + ' · ' + el.status.textContent);
+      }
+    }
+  }
+
+  // 仅在当前标签页会话内恢复抓取进度，不保存登录信息。
+  const checkpointKey = 'pxs.progress';
+  function checkpoint(next) {
+    try {
+      if (!next) sessionStorage.removeItem(checkpointKey);
+      else {
+        const items = state.items.map(({id,title,userName,url,pageCount,bookmarkCount,viewCount,createDate}) =>
+          ({id,title,userName,url,pageCount,bookmarkCount,viewCount,createDate}));
+        sessionStorage.setItem(checkpointKey,JSON.stringify({key:queryKey(),next,items}));
+      }
+    } catch (e) { log('无法保存进度 ' + e.message); }
+    showResume();
+  }
+  function queryKey() {
+    return JSON.stringify([location.href,cfg.pageFrom,cfg.pageTo,cfg.filterAI,cfg.filterR18]);
+  }
+  function showResume() {
+    if (active) { $('pxs-resume').hidden = true; return; }
+    let saved;
+    try { saved = JSON.parse(sessionStorage.getItem(checkpointKey)); }
+    catch (e) { log('进度不可用'); }
+    const button = $('pxs-resume');
+    button.hidden = !!active || saved?.key !== queryKey() || !Array.isArray(saved?.items);
+    if (!button.hidden) {
+      button.textContent = '从第 ' + saved.next + ' 页继续';
+      button.onclick = () => run(saved);
+    }
+  }
+  function historyUI(record = false) {
+    const box = $('pxs-history');
+    box.replaceChildren();
+    $('pxs-remember').checked = !!cfg.remember;
+    if (!cfg.remember) return;
+    if (record) {
+      cfg.recent = [currentKeyword(),...(cfg.recent || []).filter(k=>k!==currentKeyword())].slice(0,10);
+      persist();
+    }
+    for (const kw of cfg.recent || []) {
+      const a = document.createElement('a');
+      a.href = '/tags/' + encodeURIComponent(kw) + '/artworks';
+      a.textContent = kw;
+      box.append(a);
+    }
+  }
+  $('pxs-remember').onchange = e => {
+    cfg.remember = e.target.checked;
+    if (!cfg.remember) cfg.recent = [];
+    persist();
+    historyUI();
+  };
+  historyUI();
+
+  function run(saved) {
+    if (active) return;
+    $('pxs-settings').dataset.open = '0';
+    readRange();
+    return execute(async job => {
+      state.keyword = job.kw;
+      historyUI(true);
+      state.items = saved?.items || [];
+      state.items.forEach(mergeCache);
+      rebuild();
+      const seen = new Set(state.items.map(it => String(it.id)));
+      if (!saved) checkpoint(null);
+      const { pageFrom, pageTo } = job.options;
+      for (let p = saved?.next || pageFrom; p <= pageTo; p++) {
+        if (p > (saved?.next || pageFrom)) await wait(job, delay());
+        setStatus('抓取第 ' + p + '/' + pageTo + ' 页 · ' + state.items.length + ' 条');
+        const body = await request(job, searchUrl(job.kw, p, job.options));
+        check(job);
+        const im = body.illustManga || body.illust || body.manga;
+        if (!Array.isArray(im?.data)) throw new Error('搜索结果格式异常');
+        for (const it of im.data) {
+          if (!/^\d+$/.test(it?.id) || seen.has(String(it.id))) continue;
+          seen.add(String(it.id));
+          mergeCache(it);
+          state.items.push(it);
+        }
+        if (!im.data.length || p >= im.lastPage) break;
+        if (p < pageTo) checkpoint(p + 1);
+      }
+      checkpoint(null);
+    });
+  }
+
+  function fillData(force = false) {
+    const list = force === true ? state.items.slice() : state.items.filter(missing);
+    if (!list.length || active) return;
+    const route = location.href;
+    $('pxs-settings').dataset.open = '0';
+    el.fill.hidden = true;
+    $('pxs-confirm').hidden = $('pxs-cancel').hidden = false;
+    $('pxs-confirm').textContent = force === true ? '确认刷新' : '确认补全';
+    setStatus('请求 ' + list.length + ' 个作品详情，间隔合计约 ' +
+      Math.round((list.length - 1) * cfg.interval / 1000) + ' 秒');
+    $('pxs-cancel').onclick = () => rebuild();
+    $('pxs-confirm').onclick = () => {
+      if (location.href !== route || active) return;
+      startFill(list);
+    };
+  }
+  function startFill(list) {
+    return execute(async job => {
+      let consecutive = 0;
+      const start = Date.now();
+      try {
+        for (const [i, it] of list.entries()) {
+          if (i) await wait(job, delay());
+          const eta = i ? Math.ceil((Date.now() - start) * (list.length - i) / i / 1000) : null;
+          setStatus('补全 ' + i + '/' + list.length + (eta ? ' · 约剩 ' + eta + ' 秒' : ''));
+          try {
+            const body = await request(job, '/ajax/illust/' + it.id + '?lang=zh');
+            check(job);
+            const { b, v } = dataOf(body);
+            if (b == null && v == null) throw new Error('缺少有效数值');
+            it.__b = b ?? dataOf(it).b;
+            it.__v = v ?? dataOf(it).v;
+            const days = (Date.now() - Date.parse(body.createDate || it.createDate)) / 864e5;
+            const ttl = (days < 1 ? 1 : days < 7 ? 6 : days < 30 ? 24 : 168) * 3600000;
+            dirty.add(String(it.id));
+            counts[it.id] = { b, v, ttl, t: Date.now() };
+            if (missing(it)) throw new Error('缺少所需字段');
+            consecutive = 0;
+          } catch (e) {
+            check(job);
+            if (e.fatal) throw e;
+            job.failures = (job.failures || 0) + 1;
+            log(it.id + ' 补全失败 ' + e.message);
+            if (++consecutive >= 3 && i + 1 < list.length) {
+              pause(job, '连续失败三次，已暂停');
+              consecutive = 0;
+              await wait(job);
+            }
+          }
+          if (i % 50 === 49) persistCounts();
+        }
+      } finally {
+        pruneCounts();
+        persistCounts();
+        updateCacheAdv();
+      }
+    });
   }
 
   /* ================= 目录授权 ================= */
@@ -662,7 +853,7 @@
   const IDB_LEGACY = ['pxs.fs.v6', 'pxs.fs.v4'];
 
   function idb() {
-    try { return indexedDB; } catch (e) { return unsafeWindow && unsafeWindow.indexedDB; }
+    try { return indexedDB; } catch (e) { return window.indexedDB; }
   }
   function openDB(name) {
     return new Promise((resolve, reject) => {
@@ -704,7 +895,7 @@
   async function pickDir() {
     const w = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
     const fn = (w && w.showDirectoryPicker) || window.showDirectoryPicker;
-    if (typeof fn !== 'function') throw new Error('当前浏览器不支持目录授权（需 Chrome / Edge 86+）');
+    if (typeof fn !== 'function') throw new Error('当前浏览器不支持目录授权');
     const handle = await fn.call(w, { id: 'pxs-save-dir', mode: 'readwrite' });
     try { await idbSet(DIR_KEY, handle); } catch (e) { log('目录句柄保存失败：' + e.message); }
     return handle;
@@ -730,28 +921,28 @@
 
   /* ================= 原图下载 ================= */
   let dlChain = Promise.resolve();
-  function enqueue(fn) {
-    dlChain = dlChain
-      .then(() => sleep(800 + Math.random() * 800))
-      .then(fn)
-      .catch(e => log('下载出错：' + e.message));
-    return dlChain;
-  }
-
   function queueSave(url, name) {
+    const item = {url,name};
+    pending.add(item);
     dlStat.total++;
     renderDl();
-    return enqueue(async () => {
+    dlChain = dlChain.then(async () => {
+      if (!pending.has(item)) return;
+      await sleep(800 + Math.random() * 800);
+      if (!pending.delete(item)) return;
+      renderDl();
       try {
-        await saveImage(url, name);
-        dlStat.done++;
+        const result = await saveImage(url, name);
+        dlStat[result]++;
       } catch (e) {
+        failed.push(item);
         dlStat.fail++;
-        throw e;
+        log(e.message);
       } finally {
         renderDl();
       }
     });
+    return dlChain;
   }
 
   function pageUrl(original, page) {
@@ -770,7 +961,9 @@
 
   function fetchBlob(url) {
     return new Promise((resolve, reject) => {
+      if (!canRequest) return reject(new Error('不支持跨域下载'));
       GM_xmlhttpRequest({
+        timeout: 30000, ontimeout: () => reject(new Error('下载超时')),
         method: 'GET', url: url, responseType: 'blob',
         headers: { Referer: 'https://www.pixiv.net/' },
         onload: r => (r.status === 200 ? resolve(r.response) : reject(new Error('HTTP ' + r.status))),
@@ -792,10 +985,12 @@
 
   function gmDownload(url, rel) {
     return new Promise((resolve, reject) => {
+      if (!canDownload) return reject(new Error('不支持下载接口'));
       GM_download({
         url: url, name: rel, saveAs: !!cfg.askPath,
         headers: { Referer: 'https://www.pixiv.net/' },
         onload: () => resolve(),
+        onabort: () => reject(new DOMException('下载已中止','AbortError')),
         onerror: () => reject(new Error('GM_download 失败')),
         ontimeout: () => reject(new Error('GM_download 超时')),
       });
@@ -805,7 +1000,7 @@
   async function saveImage(url, name) {
     if (cfg.saveMode === 'dir') {
       if (!state.dirHandle) {
-        log('未选择保存文件夹 → 本次回退到 Chrome 下载目录');
+        log('未选择保存文件夹 → 本次回退到 浏览器下载目录');
         setStatus('未选择保存文件夹（设置 → 选择文件夹）');
       } else {
         try {
@@ -813,7 +1008,7 @@
           const blob = await fetchBlob(url);
           await writeToDir(state.dirHandle, name, blob);
           log('已保存到文件夹：' + name);
-          return;
+          return 'done';
         } catch (e) {
           log('写入文件夹失败：' + e.message + ' → 回退下载目录');
         }
@@ -825,26 +1020,38 @@
     try {
       await gmDownload(url, rel);
       log('已下载：' + rel);
-      return;
-    } catch (e) { /* 落到 blob 通道 */ }
+      return 'done';
+    } catch (e) {
+      if (e.name === 'AbortError') return 'cancelled';
+    }
     try {
       const blob = await fetchBlob(url);
+      if (!('download' in document.createElement('a'))) throw new Error('不支持直接保存');
       anchorSave(blob, name);
-      log('已下载（blob 通道）：' + name);
+      log('已提交浏览器保存：' + name);
+      return 'submitted';
     } catch (e) {
-      log('下载失败：' + e.message + ' → 新标签页打开');
-      window.open(url, '_blank');
+      log('下载失败：' + e.message);
+      const link = document.createElement('a');
+      link.href = url;
+      link.style.display = 'block';
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.textContent = '打开原图手动保存 ' + name;
+      $('pxs-manual').append(link);
+      throw new Error('未能保存原图');
     }
   }
 
   async function startDownload(it, thumb, btn) {
     if (btn.disabled) return;
+    if (cooldownUntil > Date.now()) return setStatus('请求受限，请稍后再试');
     btn.disabled = true;
     btn.textContent = '…';
     try {
       log('查询原图地址 ' + it.id);
       const r = await getJson('/ajax/illust/' + it.id + '?lang=zh');
-      const body = r.json && r.json.body;
+      const body = r.status === 200 && !r.json?.error && r.json?.body;
       if (!body || !body.urls || !body.urls.original) {
         throw new Error(r.status === 404 ? '作品不存在或已删除' : '拿不到原图地址（可能受限）');
       }
@@ -869,7 +1076,12 @@
     if (thumb.querySelector('.pxs-picker')) return;
     const box = document.createElement('div');
     box.className = 'pxs-picker';
-    const n = Math.min(pages, 30);
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = '关闭';
+    close.onclick = ev => { ev.preventDefault(); ev.stopPropagation(); box.remove(); };
+    box.appendChild(close);
+    const n = pages;
     for (let i = 0; i < n; i++) {
       const b = document.createElement('button');
       b.type = 'button';
@@ -893,6 +1105,26 @@
     $('pxs-min-val').value = cfg.minValue;
   }
 
+  const canRequest = typeof GM_xmlhttpRequest === 'function';
+  const canDownload = typeof GM_download === 'function';
+  const canPick = canRequest && typeof window.showDirectoryPicker === 'function';
+  if (!canPick) {
+    cfg.saveMode = 'download';
+    root.querySelector('input[value="dir"]').parentElement.hidden = true;
+    $('pxs-dirbox').parentElement.hidden = true;
+  }
+  $('pxs-dlrow').hidden = !canDownload;
+  const compact = matchMedia('(max-width:800px),(max-height:540px)');
+  function layout() {
+    const controls = $('pxs-controls');
+    const settings = $('pxs-settings');
+    if (compact.matches) $('pxs-sheet-close').after(controls);
+    else settings.before(controls);
+  }
+  compact.addEventListener('change', layout);
+  layout();
+  $('pxs-sheet-close').onclick = () => { $('pxs-settings').dataset.open = '0'; };
+
   function renderSaveMode() {
     const isDir = cfg.saveMode === 'dir';
     $('pxs-dirbox').style.opacity = isDir ? '1' : '.45';
@@ -903,13 +1135,14 @@
   }
 
   function readRange() {
-    let a = clamp(Number($('pxs-from').value) || 1, 1, 50);
-    let b = clamp(Number($('pxs-to').value) || a, 1, 50);
+    let a = clamp(Math.trunc(Number($('pxs-from').value)) || 1, 1, 50);
+    let b = clamp(Math.trunc(Number($('pxs-to').value)) || a, 1, 50);
     if (b < a) { const t = a; a = b; b = t; }
     $('pxs-from').value = a;
     $('pxs-to').value = b;
     cfg.pageFrom = a;
     cfg.pageTo = b;
+    showResume();
     persist();
   }
 
@@ -938,47 +1171,45 @@
   $('pxs-ask').addEventListener('change', e => { cfg.askPath = e.target.checked; persist(); });
   $('pxs-tpl').addEventListener('change', e => { cfg.template = e.target.value; persist(); });
 
-  $('pxs-sort-b').addEventListener('click', () => {
-    if (cfg.sortKey === 'bookmark') return;
-    cfg.sortKey = 'bookmark';
-    persist(); renderSortUI();
-    if (state.items.length) { state.page = 1; rebuild(); setStatus('已改为按收藏数 · ' + state.shown.length + '/' + state.items.length + ' 条'); }
-  });
-  $('pxs-sort-v').addEventListener('click', () => {
-    if (cfg.sortKey === 'view') return;
-    cfg.sortKey = 'view';
-    persist(); renderSortUI();
-    if (!state.items.length) return;
-    state.page = 1;
-    rebuild();
-    if (maxMetric('view') === 0) {
-      el.fill.hidden = false;
-      el.fill.textContent = '补全数据（' + state.items.length + ' 次请求）';
-      setStatus('缺少浏览量数据，点「补全数据」后才能按浏览量排序');
-    } else {
-      setStatus('已改为按浏览量 · ' + state.shown.length + '/' + state.items.length + ' 条');
-    }
-  });
-
+  for (const [id, key] of [['pxs-sort-b','bookmark'], ['pxs-sort-v','view']]) {
+    $(id).addEventListener('click', () => {
+      cfg.sortKey = key;
+      persist();
+      renderSortUI();
+      state.page = 1;
+      if (!active) rebuild();
+    });
+  }
+  $('pxs-pause').onclick = () => {
+    if (!active) return;
+    if (active.until > Date.now()) return setStatus('请再等待 ' + Math.ceil((active.until - Date.now()) / 1000) + ' 秒');
+    if (!active.paused) return pause(active, '已暂停');
+    active.paused = false;
+    $('pxs-pause').textContent = '暂停';
+    setStatus('继续中…');
+  };
+  $('pxs-stop').onclick = () => active?.controller.abort();
+  $('pxs-refresh').onclick = () => fillData(true);
   $('pxs-min-on').addEventListener('change', e => {
     cfg.minEnabled = e.target.checked;
     persist();
-    if (state.items.length) { state.page = 1; rebuild(); }
+    if (!active && state.items.length) { state.page = 1; rebuild(); }
   });
   $('pxs-min-key').addEventListener('change', e => {
     cfg.minKey = e.target.value;
     persist();
-    if (state.items.length) { state.page = 1; rebuild(); }
+    if (!active && state.items.length) { state.page = 1; rebuild(); }
   });
   $('pxs-min-val').addEventListener('change', e => {
     cfg.minValue = Math.max(0, Number(e.target.value) || 0);
     persist();
-    if (state.items.length) { state.page = 1; rebuild(); }
+    if (!active && state.items.length) { state.page = 1; rebuild(); }
   });
 
   function onFilterChange() {
     cfg.filterR18 = $('pxs-f-r18').checked;
     cfg.filterAI = $('pxs-f-ai').checked;
+    showResume();
     persist();
     log('筛选已改为：' + filterText() + '（需重新抓取生效）');
     if (state.items.length) setStatus('筛选已变更，点「开始抓取」重新获取');
@@ -1020,17 +1251,34 @@
     }
   });
 
-  $('pxs-clearcache').addEventListener('click', () => {
+  $('pxs-clearcache').addEventListener('click', async () => {
+    await cacheReady;
     const n = Object.keys(counts).length;
     counts = {};
-    persistCounts();
+    persistCounts(true);
     updateCacheAdv();
     log('已清除缓存（' + n + ' 条）');
     setStatus('本地缓存已清除');
   });
 
   $('pxs-dl').addEventListener('click', () => {
-    dlStat.done = dlStat.fail = dlStat.total = 0;
+    if ($('pxs-dl').dataset.busy === '1') return;
+    for (const k of Object.keys(dlStat)) dlStat[k] = 0;
+    failed.length = 0;
+    $('pxs-manual').replaceChildren();
+    $('pxs-retry').hidden = true;
+    renderDl();
+  });
+  $('pxs-dlstop').addEventListener('click', () => {
+    dlStat.cancelled += pending.size;
+    pending.clear();
+    renderDl();
+  });
+  $('pxs-retry').addEventListener('click', () => {
+    dlStat.total -= failed.length;
+    dlStat.fail = 0;
+    $('pxs-manual').replaceChildren();
+    for (const item of failed.splice(0)) queueSave(item.url,item.name);
     renderDl();
   });
 
@@ -1038,18 +1286,19 @@
     const s = $('pxs-settings');
     s.dataset.open = s.dataset.open === '1' ? '0' : '1';
   });
-  $('pxs-run').addEventListener('click', run);
+  $('pxs-run').addEventListener('click', () => run());
   el.fill.addEventListener('click', fillData);
   el.prev.addEventListener('click', () => { state.page--; renderPage(); });
   el.next.addEventListener('click', () => { state.page++; renderPage(); });
 
   function togglePanel(open) {
     el.panel.hidden = open === undefined ? !el.panel.hidden : !open;
+    $('pxs-settings').dataset.open = '0';
     if (!el.panel.hidden) syncKeyword();
   }
   el.fab.addEventListener('click', () => togglePanel());
   $('pxs-close').addEventListener('click', () => togglePanel(false));
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') el.panel.hidden = true; });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') togglePanel(false); });
 
   function syncKeyword() {
     const kw = currentKeyword();
@@ -1059,9 +1308,13 @@
     return kw;
   }
 
+  const cacheReady = initCache();
+  showResume();
+
   /* 恢复上次授权的文件夹（含旧版数据库迁移） */
   (async () => {
     try {
+      if (!canPick) return;
       let h = await idbGet(DIR_KEY);
       if (!h) {
         for (const legacy of IDB_LEGACY) {
@@ -1082,29 +1335,28 @@
       setDirBadge('none');
       log('恢复目录授权失败：' + e.message);
     }
-    const pr = pruneCounts();
-    updateCacheAdv();
-    log('缓存检查：清理 ' + pr.removed + ' 条，剩余 ' + pr.left + ' 条');
   })();
 
   // SPA 路由切换：清数据、更新关键词
   let lastHref = location.href;
-  setInterval(() => {
+  function syncRoute() {
     if (location.href === lastHref) return;
     lastHref = location.href;
-    const kw = syncKeyword();
-    if (kw !== state.keyword) {
-      state.items = [];
-      state.shown = [];
-      state.page = 1;
-      el.grid.innerHTML = '';
-      el.info.textContent = '—';
-      el.fill.hidden = true;
-      setStatus('关键词已切换，点「开始抓取」');
-    }
-  }, 700);
+    active?.controller.abort();
+    busy(null);
+    state.keyword = syncKeyword();
+    state.items = [];
+    state.page = 1;
+    rebuild();
+    if (!state.keyword) togglePanel(false);
+    setStatus('页面已切换，请重新抓取');
+  }
+  window.addEventListener('popstate', syncRoute);
+  window.navigation?.addEventListener('currententrychange', syncRoute);
+  setInterval(syncRoute, 1200);
 
   syncKeyword();
-  log('v1.0.2 已加载 · 关键词：' + (currentKeyword() || '(无)') + ' · ' + pageText() + ' · ' + filterText());
+  log('v2.0.0 已加载 · 关键词：' + (currentKeyword() || '(无)') + ' · ' + pageText() + ' · ' + filterText());
   log('首次使用：设置 → 使用指引；缺数值时点「补全数据」。');
+
 })();
